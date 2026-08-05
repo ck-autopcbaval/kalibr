@@ -13,6 +13,51 @@ docker build --network=host -t kalibr -f Dockerfile_ros1_20_04 .
 roslaunch basler_camera basler_camera.launch
 ```
 
+## Calibration pipeline (coverage guide → bag → calibrate)
+
+Inside the container, with the camera already running (`roslaunch basler_camera basler_camera.launch`).
+
+### 1) Capture frames with coverage guide
+Saves a PNG at **detection resolution** when **both**:
+1. detected tags/cells ≥ `--min-detect-percent` of the full grid (default **50%**), and
+2. FOV coverage bins increase (default grid `36x48`).
+
+```bash
+DATASET=/catkin_ws/src/kalibr/data/calib_dataset
+mkdir -p "$DATASET"
+rosrun kalibr kalibr_coverage_guide \
+  --topic /pylon_camera_node/image_raw \
+  --target $(rospack find kalibr)/config/target_aprilgrid.yaml \
+  --save-dir "$DATASET" \
+  --min-detect-percent 50 \
+  --cover-bins 48 64
+# optional: --cover-bins 48 64
+```
+
+Move the target around until FOV fill looks good and HUD `saved` is high enough (often ~50–150). Quit with `q`.
+
+### 2) Convert image folder → rosbag
+```bash
+DATASET=/catkin_ws/src/kalibr/data/calib_dataset
+rosrun kalibr kalibr_bagcreater \
+  --folder "$DATASET" \
+  --output-bag /catkin_ws/src/kalibr/data/calib.bag
+```
+
+`kalibr_bagcreater` writes topic `/cam0/image_raw` (from the `cam0/` folder name).
+
+### 3) Run camera calibration
+```bash
+rosrun kalibr kalibr_calibrate_cameras \
+  --bag /catkin_ws/src/kalibr/data/calib.bag \
+  --topics /cam0/image_raw \
+  --models pinhole-radtan \
+  --target $(rospack find kalibr)/config/target_aprilgrid.yaml
+```
+
+Results (`*-camchain.yaml`, report PDF, etc.) are written next to the bag / cwd.
+
+
 ## Introduction
 Kalibr is a toolbox that solves the following calibration problems:
 

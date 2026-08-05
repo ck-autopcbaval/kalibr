@@ -1,0 +1,20 @@
+# Kalibr AprilGrid target template
+# Copy and edit to match YOUR physical board before use.
+#
+# tagRows / tagCols: number of AprilTags (not corner count).
+# tagSize: edge length of one tag [m].
+# tagSpacing: gap between tags as a fraction of tagSize
+#   (gap_meters = tagSpacing * tagSize).
+#
+# Generate a printable PDF with:
+#   rosrun kalibr kalibr_create_target_pdf --type apriltag --nx 6 --ny 6 --tsize 0.088 --tspace 0.3
+#
+# Usage:
+#   rosrun kalibr kalibr_coverage_guide --topic /cam0/image_raw --target $(rospack find kalibr)/config/target_aprilgrid.yaml
+#   rosrun kalibr kalibr_calibrate_cameras --target $(rospack find kalibr)/config/target_aprilgrid.yaml ...
+
+target_type: 'aprilgrid'
+tagRows: 5                    # number of tags in y (int >= 3)
+tagCols: 9                    # number of tags in x (int >= 3)
+tagSize: 0.0065                # size of one tag edge [m]
+tagSpacing: 0.3               # spacing ratio (gap = tagSpacing * tagSize)

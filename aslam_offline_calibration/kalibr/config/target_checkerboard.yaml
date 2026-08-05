@@ -1,0 +1,15 @@
+# Kalibr checkerboard target template
+# Copy and edit to match YOUR physical board before use.
+#
+# targetRows / targetCols are the number of INTERNAL CORNERS, not squares.
+# Example: a board with 7 x 9 squares has 6 x 8 internal corners.
+#
+# Usage:
+#   rosrun kalibr kalibr_coverage_guide --topic /cam0/image_raw --target $(rospack find kalibr)/config/target_checkerboard.yaml
+#   rosrun kalibr kalibr_calibrate_cameras --target $(rospack find kalibr)/config/target_checkerboard.yaml ...
+
+target_type: 'checkerboard'
+targetRows: 10                 # internal corner rows  (int >= 3)
+targetCols: 8                 # internal corner cols  (int >= 3)
+rowSpacingMeters: 0.02        # vertical spacing between corners [m]
+colSpacingMeters: 0.02        # horizontal spacing between corners [m]

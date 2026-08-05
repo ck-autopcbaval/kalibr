@@ -1,0 +1,602 @@
+#!/usr/bin/env python
+"""Live FOV coverage guide for Kalibr calibration targets.
+
+Subscribes to a ROS image topic, detects checkerboard / AprilGrid from a
+Kalibr target YAML, and accumulates grid / tag rectangle footprints so you can
+see which parts of the image FOV still need coverage. Does not run calibration.
+"""
+from __future__ import print_function
+
+import argparse
+import os
+import threading
+
+import cv2
+import numpy as np
+import rospy
+from cv_bridge import CvBridge, CvBridgeError
+from sensor_msgs.msg import CompressedImage, Image
+
+import aslam_cv as acv
+import aslam_cameras_april as acv_april
+import kalibr_common as kc
+import sm
+
+np.set_printoptions(suppress=True)
+
+COVER_BIN_ROWS = 36
+COVER_BIN_COLS = 48
+COVER_INCREMENT = 40.0
+COVER_MAX = 255.0
+COVER_LINE_THICKNESS = 1
+COVER_DILATE_KERNEL = 3
+COVER_EDGE_SAMPLES = 24
+# Work resolution for display/detection. 4K Basler frames must be downscaled.
+DEFAULT_MAX_SIDE = 960
+DEFAULT_DISPLAY_HZ = 20.0
+DEFAULT_DETECT_HZ = 3.0
+
+
+def _as_corner_map(observation):
+  """Map target corner index -> image (x, y) for observed corners."""
+  idxs = np.asarray(observation.getCornersIdx()).reshape(-1)
+  pts = np.asarray(observation.getCornersImageFrame())
+  corner_map = {}
+  for i, idx in enumerate(idxs):
+    corner_map[int(idx)] = (float(pts[i, 0]), float(pts[i, 1]))
+  return corner_map
+
+
+def _quad_if_complete(corner_map, indices):
+  pts = []
+  for idx in indices:
+    if idx not in corner_map:
+      return None
+    pts.append(corner_map[idx])
+  return np.array(pts, dtype=np.float32)
+
+
+def extract_target_geometry(observation, target, target_type):
+  """Build drawable quads and an outline for one observation."""
+  corner_map = _as_corner_map(observation)
+  if not corner_map:
+    return [], None
+
+  rows = int(target.rows())
+  cols = int(target.cols())
+  quads = []
+
+  if target_type == "aprilgrid":
+    tag_rows = rows // 2
+    tag_cols = cols // 2
+    for tr in range(tag_rows):
+      for tc in range(tag_cols):
+        base_id = tr * cols * 2 + tc * 2
+        idxs = [base_id, base_id + 1, base_id + cols + 1, base_id + cols]
+        quad = _quad_if_complete(corner_map, idxs)
+        if quad is not None:
+          quads.append(quad)
+
+    pts = np.array(list(corner_map.values()), dtype=np.float32)
+    if len(pts) >= 3:
+      hull = cv2.convexHull(pts.reshape(-1, 1, 2))
+      outline = hull.reshape(-1, 2).astype(np.float32)
+    else:
+      outline = None
+  else:
+    raise RuntimeError("Unsupported target type for geometry overlay: {0}".format(target_type))
+
+  return quads, outline
+
+
+class CoverageMap(object):
+  def __init__(self, height, width, bin_rows=COVER_BIN_ROWS, bin_cols=COVER_BIN_COLS):
+    self.height = height
+    self.width = width
+    self.bin_rows = bin_rows
+    self.bin_cols = bin_cols
+    self.canvas = np.zeros((height, width), dtype=np.float32)
+    self.bin_hits = np.zeros((bin_rows, bin_cols), dtype=np.uint8)
+    self.num_accepted = 0
+
+  def reset(self):
+    self.canvas.fill(0.0)
+    self.bin_hits.fill(0)
+    self.num_accepted = 0
+
+  def _draw_poly(self, pts, increment=COVER_INCREMENT):
+    if pts is None or len(pts) < 2:
+      return
+    layer = np.zeros_like(self.canvas)
+    poly = np.round(pts).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(layer, [poly], isClosed=True, color=increment, thickness=COVER_LINE_THICKNESS, lineType=cv2.LINE_AA)
+    if COVER_DILATE_KERNEL > 1:
+      kernel = np.ones((COVER_DILATE_KERNEL, COVER_DILATE_KERNEL), np.uint8)
+      layer_u8 = np.clip(layer, 0, 255).astype(np.uint8)
+      layer = cv2.dilate(layer_u8, kernel).astype(np.float32)
+    np.minimum(self.canvas + layer, COVER_MAX, out=self.canvas)
+
+    for i in range(len(pts)):
+      x0, y0 = pts[i]
+      x1, y1 = pts[(i + 1) % len(pts)]
+      for t in np.linspace(0.0, 1.0, num=COVER_EDGE_SAMPLES):
+        self._mark_bin(x0 + t * (x1 - x0), y0 + t * (y1 - y0))
+
+  def _mark_bin(self, x, y):
+    if x < 0 or y < 0 or x >= self.width or y >= self.height:
+      return
+    br = min(self.bin_rows - 1, int(y * self.bin_rows / float(self.height)))
+    bc = min(self.bin_cols - 1, int(x * self.bin_cols / float(self.width)))
+    self.bin_hits[br, bc] = 1
+
+  def accumulate(self, quads, outline):
+    for quad in quads:
+      self._draw_poly(quad)
+    if outline is not None:
+      self._draw_poly(outline, increment=COVER_INCREMENT * 1.25)
+    self.num_accepted += 1
+
+  def fill_percent(self):
+    return 100.0 * float(np.count_nonzero(self.bin_hits)) / float(self.bin_hits.size)
+
+  def tinted_overlay(self, bgr_image, alpha=0.45):
+    cover_u8 = np.clip(self.canvas, 0, 255).astype(np.uint8)
+    if not np.any(cover_u8):
+      return bgr_image
+    color = np.zeros_like(bgr_image)
+    color[:, :, 1] = cover_u8
+    mask = cover_u8 > 0
+    out = bgr_image.copy()
+    out[mask] = cv2.addWeighted(bgr_image, 1.0 - alpha, color, alpha, 0)[mask]
+    return out
+
+
+class AprilTargetDetector(object):
+  """Kalibr AprilGrid detector (checkerboard uses a faster OpenCV path)."""
+
+  def __init__(self, geometry, target_config):
+    params = target_config.getTargetParams()
+    options = acv_april.AprilgridOptions()
+    options.minTagsForValidObs = int(np.max([params["tagRows"], params["tagCols"]]) + 1)
+    options.showExtractionVideo = False
+    self.grid = acv_april.GridCalibrationTargetAprilgrid(
+        params["tagRows"], params["tagCols"], params["tagSize"], params["tagSpacing"], options)
+    det_options = acv.GridDetectorOptions()
+    det_options.filterCornerOutliers = False
+    self.detector = acv.GridDetector(geometry, self.grid, det_options)
+
+  def detect(self, stamp, image):
+    return self.detector.findTarget(stamp, image)
+
+
+def create_dummy_geometry(model, width, height):
+  if model != "pinhole-radtan":
+    raise RuntimeError("Unsupported --model '{0}'. Only 'pinhole-radtan' is supported in v1.".format(model))
+  fx = fy = float(max(width, height))
+  cx = width * 0.5
+  cy = height * 0.5
+  cam = kc.ConfigReader.AslamCamera(
+      "pinhole", [fx, fy, cx, cy], "radtan", [0.0, 0.0, 0.0, 0.0], [width, height])
+  return cam.geometry
+
+
+def detect_checkerboard_opencv(gray, rows, cols):
+  """Fast OpenCV checkerboard detect. pattern = (cols, rows)."""
+  pattern = (int(cols), int(rows))
+  if hasattr(cv2, "findChessboardCornersSB"):
+    flags = 0
+    if hasattr(cv2, "CALIB_CB_EXHAUSTIVE"):
+      flags |= cv2.CALIB_CB_EXHAUSTIVE
+    if hasattr(cv2, "CALIB_CB_NORMALIZE_IMAGE"):
+      flags |= cv2.CALIB_CB_NORMALIZE_IMAGE
+    ok, corners = cv2.findChessboardCornersSB(gray, pattern, flags=flags)
+    if ok:
+      return True, corners
+  flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FILTER_QUADS
+  ok, corners = cv2.findChessboardCorners(gray, pattern, flags)
+  if ok and corners is not None:
+    term = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.1)
+    cv2.cornerSubPix(gray, corners, (5, 5), (-1, -1), term)
+  return bool(ok), corners
+
+
+def quads_from_checkerboard_corners(corners, rows, cols):
+  pts = np.asarray(corners, dtype=np.float32).reshape(int(rows), int(cols), 2)
+  quads = []
+  for r in range(rows - 1):
+    for c in range(cols - 1):
+      quads.append(np.array([pts[r, c], pts[r, c + 1], pts[r + 1, c + 1], pts[r + 1, c]], dtype=np.float32))
+  outline = np.array([pts[0, 0], pts[0, cols - 1], pts[rows - 1, cols - 1], pts[rows - 1, 0]],
+                     dtype=np.float32)
+  return quads, outline
+
+
+def draw_geometry(image_bgr, quads, outline, color=(0, 255, 255), thickness=2):
+  for quad in quads:
+    poly = np.round(quad).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(image_bgr, [poly], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
+  if outline is not None:
+    poly = np.round(outline).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(image_bgr, [poly], isClosed=True, color=(0, 165, 255), thickness=thickness + 1,
+                  lineType=cv2.LINE_AA)
+
+
+def draw_hud(image_bgr, stats):
+  lines = [
+      "pattern: {0}".format(stats.get("pattern", "?")),
+      "obs: {0}   saved: {1}   det: {2:.0f}ms".format(
+          stats["num_obs"], stats.get("num_saved", 0), stats.get("detect_ms", 0.0)),
+      "this frame: {0}/{1} ({2:.0f}%)   FOV fill: {3:.1f}%".format(
+          stats["num_cells"], stats.get("expected_cells", "?"),
+          stats.get("detect_percent", 0.0), stats["fill_percent"]),
+      "save if: detect>={0:.0f}% + new FOV bin".format(stats.get("min_detect_percent", 0.0)),
+      "keys: [r]eset  [s]napshot  [q]uit",
+  ]
+  if stats.get("hint"):
+    lines.insert(0, stats["hint"])
+  if not stats["detected"]:
+    lines.insert(0, "Detection failed...")
+
+  y = 24
+  for text in lines:
+    cv2.putText(image_bgr, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(image_bgr, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 1, cv2.LINE_AA)
+    y += 20
+
+
+class CoverageGuide(object):
+  def __init__(self, topic, target_config, model, force_raw=False, max_side=DEFAULT_MAX_SIDE,
+               display_hz=DEFAULT_DISPLAY_HZ, detect_hz=DEFAULT_DETECT_HZ,
+               save_dir=None, cam_name="cam0",
+               cover_bins=(COVER_BIN_ROWS, COVER_BIN_COLS),
+               min_detect_percent=50.0):
+    self.topic = topic
+    self.target_config = target_config
+    self.target_type = target_config.getTargetType()
+    self.target_params = target_config.getTargetParams()
+    self.model = model
+    self.max_side = int(max_side)
+    self.cover_bin_rows = int(cover_bins[0])
+    self.cover_bin_cols = int(cover_bins[1])
+    self.min_detect_percent = float(min_detect_percent)
+    self.bridge = CvBridge()
+    self.window_name = "Coverage guide: {0}".format(topic)
+    self.save_dir = save_dir
+    self.cam_name = cam_name
+    self.save_cam_dir = None
+    self.num_saved = 0
+    self._expected_cells = self._compute_expected_cells()
+
+    self.april_detector = None
+    self.coverage = None
+    self.last_frame = None
+    self.snapshot_idx = 0
+    self.work_w = None
+    self.work_h = None
+
+    self._lock = threading.Lock()
+    self._latest_work = None
+    self._latest_stamp = None
+    self._detect_busy = False
+    self._last_quads = []
+    self._last_outline = None
+    self._last_detected = False
+    self._last_detect_ms = 0.0
+    self._last_hint = ""
+    self._pattern_label = self._make_pattern_label()
+
+    if self.save_dir:
+      self.save_cam_dir = os.path.join(os.path.abspath(self.save_dir), self.cam_name)
+      if not os.path.isdir(self.save_cam_dir):
+        os.makedirs(self.save_cam_dir)
+      print("Saving when detect>={0:.0f}% of grid AND FOV bins increase -> {1} ({2}x{3} bins)".format(
+          self.min_detect_percent, self.save_cam_dir, self.cover_bin_rows, self.cover_bin_cols))
+
+    use_compressed = ("compressed" in topic) and (not force_raw)
+    sub_kwargs = dict(queue_size=1, buff_size=2**28, tcp_nodelay=True)
+    if use_compressed:
+      self.image_sub = rospy.Subscriber(topic, CompressedImage, self.callback_compressed, **sub_kwargs)
+    else:
+      self.image_sub = rospy.Subscriber(topic, Image, self.callback_raw, **sub_kwargs)
+
+    cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(self.window_name, 960, 720)
+    boot = np.zeros((480, 640, 3), dtype=np.uint8)
+    cv2.putText(boot, "Waiting for images...", (30, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+    cv2.imshow(self.window_name, boot)
+    cv2.waitKey(1)
+
+    self._display_timer = rospy.Timer(rospy.Duration(1.0 / float(display_hz)), self._on_display)
+    self._detect_timer = rospy.Timer(rospy.Duration(1.0 / float(detect_hz)), self._on_detect)
+
+    print("Pipeline: display {0:.0f} Hz, detect {1:.0f} Hz, max_side={2}, cover_bins={3}x{4}".format(
+        display_hz, detect_hz, self.max_side, self.cover_bin_rows, self.cover_bin_cols))
+    print("Looking for: {0}".format(self._pattern_label))
+
+  def _make_pattern_label(self):
+    if self.target_type == "checkerboard":
+      return "checkerboard internal corners cols x rows = {0} x {1}".format(
+          self.target_params["targetCols"], self.target_params["targetRows"])
+    return "aprilgrid tags {0} x {1}".format(
+        self.target_params["tagCols"], self.target_params["tagRows"])
+
+  def _compute_expected_cells(self):
+    if self.target_type == "aprilgrid":
+      return max(1, int(self.target_params["tagRows"]) * int(self.target_params["tagCols"]))
+    # Full checkerboard detection yields (rows-1)*(cols-1) cell quads.
+    rows = int(self.target_params["targetRows"])
+    cols = int(self.target_params["targetCols"])
+    return max(1, (rows - 1) * (cols - 1))
+
+  def _detect_percent(self, quads):
+    return 100.0 * float(len(quads)) / float(self._expected_cells)
+
+  def _ensure_initialized(self, image):
+    if self.coverage is not None:
+      return
+    height, width = image.shape[:2]
+    scale = min(1.0, float(self.max_side) / float(max(height, width)))
+    self.work_w = max(1, int(round(width * scale)))
+    self.work_h = max(1, int(round(height * scale)))
+    self.coverage = CoverageMap(
+        self.work_h, self.work_w,
+        bin_rows=self.cover_bin_rows, bin_cols=self.cover_bin_cols)
+    if self.target_type == "aprilgrid":
+      geometry = create_dummy_geometry(self.model, self.work_w, self.work_h)
+      self.april_detector = AprilTargetDetector(geometry, self.target_config)
+    print("Initialized work resolution (source {0}x{1} -> work {2}x{3})".format(
+        width, height, self.work_w, self.work_h))
+
+  def _resize_to_work(self, gray_image):
+    self._ensure_initialized(gray_image)
+    if gray_image.shape[1] == self.work_w and gray_image.shape[0] == self.work_h:
+      return gray_image
+    return cv2.resize(gray_image, (self.work_w, self.work_h), interpolation=cv2.INTER_AREA)
+
+  def _to_gray(self, image):
+    if image.ndim == 2:
+      return image
+    if image.shape[2] == 4:
+      return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+  def _store_latest(self, gray_image, stamp=None):
+    work = self._resize_to_work(gray_image)
+    with self._lock:
+      self._latest_work = work
+      if self.save_cam_dir is not None:
+        self._latest_stamp = stamp if stamp is not None else rospy.Time.now()
+
+  def callback_raw(self, msg):
+    try:
+      if msg.encoding in ("mono8", "mono16", "rgb8", "bgr8", "bgra8", "rgba8"):
+        np_image = np.array(self.bridge.imgmsg_to_cv2(msg, "mono8"))
+      else:
+        np_image = np.array(self.bridge.imgmsg_to_cv2(msg))
+        if np_image.ndim == 3:
+          np_image = self._to_gray(np_image)
+    except CvBridgeError as e:
+      print("Could not convert ros message to opencv image:", e)
+      return
+    self._store_latest(np_image, stamp=msg.header.stamp)
+
+  def callback_compressed(self, msg):
+    try:
+      np_image = np.array(self.bridge.compressed_imgmsg_to_cv2(msg))
+      np_image = self._to_gray(np_image)
+    except CvBridgeError as e:
+      print("Could not convert ros message to opencv image:", e)
+      return
+    self._store_latest(np_image, stamp=msg.header.stamp)
+
+  def _stamp_filename(self, stamp):
+    # kalibr_bagcreater expects "<secs><9-digit nsecs>.png"
+    return "{0}{1:09d}.png".format(int(stamp.secs), int(stamp.nsecs))
+
+  def _maybe_save(self, image, stamp):
+    """Save the same resolution used for detection (needed for AprilGrid on large sensors)."""
+    if self.save_cam_dir is None or image is None:
+      return False
+    path = os.path.join(self.save_cam_dir, self._stamp_filename(stamp))
+    if os.path.exists(path):
+      # Avoid overwrite if stamp collides; nudge by 1 ns.
+      stamp = rospy.Time.from_sec(stamp.to_sec() + 1e-9)
+      path = os.path.join(self.save_cam_dir, self._stamp_filename(stamp))
+    ok = cv2.imwrite(path, image)
+    if not ok:
+      print("Failed to write {0}".format(path))
+      return False
+    self.num_saved += 1
+    print("Saved [{0}] {1}".format(self.num_saved, path))
+    return True
+
+  def _on_display(self, _event):
+    with self._lock:
+      work = None if self._latest_work is None else self._latest_work.copy()
+      quads = list(self._last_quads)
+      outline = None if self._last_outline is None else self._last_outline.copy()
+      detected = self._last_detected
+      detect_ms = self._last_detect_ms
+      hint = self._last_hint
+      num_saved = self.num_saved
+
+    if work is None or self.coverage is None:
+      cv2.waitKey(1)
+      return
+
+    display = cv2.cvtColor(work, cv2.COLOR_GRAY2BGR)
+    display = self.coverage.tinted_overlay(display)
+    if detected:
+      draw_geometry(display, quads, outline)
+    draw_hud(display, {
+        "detected": detected,
+        "num_obs": self.coverage.num_accepted,
+        "num_saved": num_saved,
+        "num_cells": len(quads) if detected else 0,
+        "expected_cells": self._expected_cells,
+        "detect_percent": self._detect_percent(quads) if detected else 0.0,
+        "min_detect_percent": self.min_detect_percent,
+        "fill_percent": self.coverage.fill_percent(),
+        "detect_ms": detect_ms,
+        "pattern": self._pattern_label,
+        "hint": hint,
+    })
+    self.last_frame = display
+    cv2.imshow(self.window_name, display)
+    self._handle_keys()
+
+  def _on_detect(self, _event):
+    if self._detect_busy or self.coverage is None:
+      return
+    with self._lock:
+      if self._latest_work is None:
+        return
+      work = self._latest_work.copy()
+      stamp = self._latest_stamp
+    self._detect_busy = True
+    try:
+      t0 = cv2.getTickCount()
+      success, quads, outline, hint = self._detect_work(work)
+      t1 = cv2.getTickCount()
+      detect_ms = 1000.0 * (t1 - t0) / cv2.getTickFrequency()
+      if success and (quads or outline is not None):
+        detect_pct = self._detect_percent(quads)
+        # Only strong detections update FOV / may save (avoid filling bins with scraps).
+        if detect_pct >= self.min_detect_percent:
+          bins_before = int(np.count_nonzero(self.coverage.bin_hits))
+          self.coverage.accumulate(quads, outline)
+          bins_after = int(np.count_nonzero(self.coverage.bin_hits))
+          if bins_after > bins_before:
+            self._maybe_save(work, stamp if stamp is not None else rospy.Time.now())
+        else:
+          hint = "Detect {0:.0f}% < min {1:.0f}% — not saving".format(
+              detect_pct, self.min_detect_percent)
+      with self._lock:
+        self._last_detected = bool(success)
+        self._last_quads = quads if success else []
+        self._last_outline = outline if success else None
+        self._last_detect_ms = detect_ms
+        self._last_hint = hint
+    finally:
+      self._detect_busy = False
+
+  def _detect_work(self, work):
+    if self.target_type == "checkerboard":
+      rows = int(self.target_params["targetRows"])
+      cols = int(self.target_params["targetCols"])
+      ok, corners = detect_checkerboard_opencv(work, rows, cols)
+      if ok:
+        quads, outline = quads_from_checkerboard_corners(corners, rows, cols)
+        return True, quads, outline, ""
+      ok_swap, corners_swap = detect_checkerboard_opencv(work, cols, rows)
+      if ok_swap:
+        quads, outline = quads_from_checkerboard_corners(corners_swap, cols, rows)
+        hint = "Found with SWAPPED rows/cols! Fix YAML (try rows={0}, cols={1})".format(cols, rows)
+        print(hint)
+        return True, quads, outline, hint
+      hint = "No board. Check INTERNAL corners ({0}x{1}), full board in view.".format(cols, rows)
+      return False, [], None, hint
+
+    stamp = acv.Time(rospy.Time.now().secs, rospy.Time.now().nsecs)
+    success, observation = self.april_detector.detect(stamp, work)
+    if not success:
+      return False, [], None, "AprilGrid not found (need enough tags in view)."
+    quads, outline = extract_target_geometry(observation, self.april_detector.grid, "aprilgrid")
+    return True, quads, outline, ""
+
+  def _handle_keys(self):
+    key = cv2.waitKey(1) & 0xFF
+    if key in (ord("q"), 27):
+      rospy.signal_shutdown("user quit")
+    elif key == ord("r"):
+      if self.coverage is not None:
+        self.coverage.reset()
+        print("Coverage reset.")
+    elif key == ord("s"):
+      if self.last_frame is not None:
+        filename = "coverage_guide_{0:04d}.png".format(self.snapshot_idx)
+        cv2.imwrite(filename, self.last_frame)
+        self.snapshot_idx += 1
+        print("Saved snapshot to {0}".format(os.path.abspath(filename)))
+
+
+def main():
+  parser = argparse.ArgumentParser(
+      description="Live FOV coverage guide for Kalibr targets (checkerboard / aprilgrid). "
+                  "Accumulates detected grid/tag rectangles so you can see uncovered image regions. "
+                  "Optionally saves detection-resolution frames when detect% is high enough AND "
+                  "FOV coverage bins increase (dataset layout for kalibr_bagcreater).")
+  parser.add_argument("--topic", dest="topic", required=True, help="Camera image topic to subscribe to")
+  parser.add_argument("--target", dest="targetYaml", required=True,
+                      help="Kalibr calibration target configuration YAML")
+  parser.add_argument("--model", dest="model", default="pinhole-radtan",
+                      help="Provisional camera model for detection (default: pinhole-radtan)")
+  parser.add_argument("--max-side", dest="max_side", type=int, default=DEFAULT_MAX_SIDE,
+                      help="Max image side for detection/display (default: {0})".format(DEFAULT_MAX_SIDE))
+  parser.add_argument("--display-hz", dest="display_hz", type=float, default=DEFAULT_DISPLAY_HZ,
+                      help="GUI refresh rate (default: {0})".format(DEFAULT_DISPLAY_HZ))
+  parser.add_argument("--detect-hz", dest="detect_hz", type=float, default=DEFAULT_DETECT_HZ,
+                      help="Detection rate (default: {0})".format(DEFAULT_DETECT_HZ))
+  parser.add_argument("--save-dir", dest="save_dir", default=None,
+                      help="If set, save under <save-dir>/<cam-name>/ when detect%% >= "
+                           "--min-detect-percent AND FOV bins increase")
+  parser.add_argument("--cam-name", dest="cam_name", default="cam0",
+                      help="Camera folder name under --save-dir (default: cam0)")
+  parser.add_argument("--cover-bins", dest="cover_bins", type=int, nargs=2, metavar=("ROWS", "COLS"),
+                      default=[COVER_BIN_ROWS, COVER_BIN_COLS],
+                      help="FOV coverage grid size (default: {0} {1}). Finer => more saves.".format(
+                          COVER_BIN_ROWS, COVER_BIN_COLS))
+  parser.add_argument("--min-detect-percent", dest="min_detect_percent", type=float, default=50.0,
+                      help="Min fraction of grid tags/cells that must be detected to update FOV "
+                           "and save (default: %(default)s)")
+  parser.add_argument("--no-compressed", action="store_true", dest="no_compressed",
+                      help="Force sensor_msgs/Image even if the topic name contains 'compressed'")
+  parser.add_argument("--verbose", action="store_true", dest="verbose", help="Verbose SM logging")
+  parsed = parser.parse_args()
+
+  if parsed.verbose:
+    sm.setLoggingLevel(sm.LoggingLevel.Debug)
+  else:
+    sm.setLoggingLevel(sm.LoggingLevel.Info)
+
+  if not os.path.isfile(parsed.targetYaml):
+    raise RuntimeError("Target YAML not found: {0}".format(parsed.targetYaml))
+
+  if parsed.cover_bins[0] < 2 or parsed.cover_bins[1] < 2:
+    raise RuntimeError("--cover-bins ROWS COLS must both be >= 2")
+  if parsed.min_detect_percent < 0.0 or parsed.min_detect_percent > 100.0:
+    raise RuntimeError("--min-detect-percent must be in [0, 100]")
+
+  target_config = kc.ConfigReader.CalibrationTargetParameters(parsed.targetYaml)
+  if target_config.getTargetType() == "circlegrid":
+    raise RuntimeError("circlegrid is not supported by kalibr_coverage_guide (v1).")
+
+  print("Initializing coverage guide")
+  print("  Topic:  {0}".format(parsed.topic))
+  print("  Model:  {0}".format(parsed.model))
+  print("  Max side: {0}".format(parsed.max_side))
+  print("  Cover bins: {0} x {1}".format(parsed.cover_bins[0], parsed.cover_bins[1]))
+  print("  Min detect %%: {0:.1f}".format(parsed.min_detect_percent))
+  if parsed.save_dir:
+    print("  Save dir: {0}/{1}".format(parsed.save_dir, parsed.cam_name))
+  print("  Target:")
+  target_config.printDetails()
+
+  rospy.init_node("kalibr_coverage_guide", anonymous=True)
+  CoverageGuide(
+      parsed.topic, target_config, parsed.model,
+      force_raw=parsed.no_compressed, max_side=parsed.max_side,
+      display_hz=parsed.display_hz, detect_hz=parsed.detect_hz,
+      save_dir=parsed.save_dir, cam_name=parsed.cam_name,
+      cover_bins=parsed.cover_bins, min_detect_percent=parsed.min_detect_percent)
+
+  try:
+    rospy.spin()
+  except KeyboardInterrupt:
+    print("Shutting down")
+
+  cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+  main()
