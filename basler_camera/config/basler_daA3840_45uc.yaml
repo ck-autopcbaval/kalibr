@@ -1,12 +1,20 @@
 # ROS1 pylon_camera config for Basler daA3840-45uc
 # Ported from isaac_lab_xarm2 ROS2 basler_daA3840_45uc.yaml
+#
+# Notes for this sensor:
+# - set_binning does not actually reduce resolution (stays 3840x2160).
+# - brightness_continuous + auto exposure on 4K can collapse publish rate
+#   to ~2 Hz and lock /frame_rate there until node restart.
 
 camera_frame: pylon_camera_optical_frame
 device_user_id: ""
-image_encoding: "bgr8"
-frame_rate: 30.0
-brightness: 50
-brightness_continuous: true
-exposure_auto: true
+image_encoding: "mono8"
+frame_rate: 15.0
+
+# Fixed exposure (us). Avoid brightness search — it tanks FPS on 4K.
+exposure_auto: false
 gain_auto: true
-auto_exposure_upper_limit: 30000.0
+exposure: 50000.0
+
+# Keep false. Continuous brightness hunting was locking output ~2.5 Hz.
+brightness_continuous: false

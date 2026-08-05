@@ -72,6 +72,7 @@ catkin_install_python(
     python/kalibr_camera_focus
     python/kalibr_bagextractor
     python/kalibr_camera_validator
+    python/kalibr_coverage_guide
     python/kalibr_visualize_calibration
     python/kalibr_calibrate_cameras
     python/kalibr_visualize_distortion
@@ -79,4 +80,8 @@ catkin_install_python(
     python/kalibr_create_target_pdf
     python/kalibr_calibrate_rs_cameras
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY config/
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config
 )
